@@ -1,90 +1,23 @@
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
-import os
 from dotenv import load_dotenv
+from .utils import serialize_list, deserialize_list
 from .schema import PostCreate, PostUpdate, PostResponse
+from .clients.d1_client import SimpleD1Client
+from .clients.r2_client import SimpleR2Client
 
 # Load environment variables
 load_dotenv()
 
 app = FastAPI(title="FastAPI Cloudflare", version="1.0.0")
 
-# Cloudflare D1 configuration
-CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
-CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
-D1_DATABASE_ID = os.getenv("D1_DATABASE_ID")
-
-if not all([CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, D1_DATABASE_ID]):
-    print("WARNING: Missing Cloudflare environment variables!")
-
-
-class SimpleD1Client:
-    def __init__(self):
-        # Use the global config variables
-        if not all([CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, D1_DATABASE_ID]):
-            raise ValueError("Missing Cloudflare credentials")
-
-        self.url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/d1/database/{D1_DATABASE_ID}/query"
-        self.headers = {
-            "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
-            "Content-Type": "application/json"
-        }
-
-    async def test_connection(self):
-        """Simple connection test - just run SELECT 1"""
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                self.url,
-                headers=self.headers,
-                json={"sql": "SELECT 1"}
-            )
-
-            if response.status_code != 200:
-                raise Exception(f"D1 API returned {response.status_code}")
-
-            result = response.json()
-            if not result.get("success"):
-                raise Exception("D1 query failed")
-
-            return True
-
-    async def execute_query(self, sql: str, params: list = None):
-        """Execute any SQL query on D1 database"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            payload = {
-                "sql": sql,
-                "params": params or []
-            }
-
-            response = await client.post(
-                self.url,
-                headers=self.headers,
-                json=payload
-            )
-
-            if response.status_code != 200:
-                error_detail = response.text
-                print(f"D1 API Error: {response.status_code} - {error_detail}")
-                raise Exception(f"Database query failed: {response.status_code}")
-
-            result = response.json()
-
-            if not result.get("success", False):
-                print(f"D1 Query Failed: {result}")
-                raise Exception(f"Query execution failed: {result.get('errors', 'Unknown error')}")
-
-            return result["result"]
-
 
 # Dependency injection
 def get_d1_client():
-    if not all([CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, D1_DATABASE_ID]):
-        raise HTTPException(
-            status_code=500,
-            detail="Server configuration error: Missing Cloudflare credentials"
-        )
     return SimpleD1Client()
+
+def get_r2_client():
+    return SimpleR2Client()
 
 
 @app.get("/")
@@ -97,11 +30,22 @@ def read_root():
 
 # Usage in your health check:
 @app.get("/health")
-async def health_check():
+async def health_check(
+        d1: SimpleD1Client = Depends(get_d1_client),
+        r2: SimpleR2Client = Depends(get_r2_client)
+):
     try:
-        client = SimpleD1Client()
-        await client.test_connection()
-        return {"status": "healthy", "database": "connected"}
+        # Test D1 connection
+        await d1.test_connection()
+
+        # Test R2 connection
+        await r2.test_connection()
+
+        return {
+            "status": "healthy",
+            "database": "connected",
+            "storage": "connected"
+        }
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Health check failed: {str(e)}")
 
@@ -131,3 +75,117 @@ async def initialize_database(d1: SimpleD1Client = Depends(get_d1_client)):
     except Exception as e:
         print(f"Database initialization failed: {e}")
         raise HTTPException(status_code=500, detail="Failed to initialize database")
+
+
+@app.post("/upload")
+async def upload_media(
+        file: UploadFile = File(...),
+        r2: SimpleR2Client = Depends(get_r2_client)
+):
+    """Upload a media file to R2 storage and return the URL"""
+    try:
+        # Validate file type
+        allowed_types = ["image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp"]
+        if file.content_type not in allowed_types:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File type {file.content_type} not allowed. Use: {', '.join(allowed_types)}"
+            )
+
+        # Validate file size (optional - e.g., max 10MB)
+        max_size = 10 * 1024 * 1024  # 10MB in bytes
+        file.file.seek(0, 2)  # Seek to end
+        file_size = file.file.tell()
+        file.file.seek(0)  # Reset to beginning
+
+        if file_size > max_size:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File too large. Maximum size is {max_size // (1024 * 1024)}MB"
+            )
+
+        # Upload to R2
+        file_url = await r2.upload_file(file)
+
+        return {
+            "url": file_url,
+            "type": "image",
+            "filename": file.filename,
+            "size": file_size,
+            "content_type": file.content_type
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error uploading file: {e}")
+        raise HTTPException(status_code=500, detail="Failed to upload file")
+
+
+@app.post("/posts", response_model=PostResponse, status_code=201)
+async def create_post(post: PostCreate, d1: SimpleD1Client = Depends(get_d1_client)):
+    """Create a new post"""
+    try:
+        # Convert lists to JSON strings for database storage
+        tags_json = serialize_list(post.tags)
+        media_urls_json = serialize_list(post.media_urls)
+        media_types_json = serialize_list(post.media_types)
+
+        result = await d1.execute_query("""
+                                        INSERT INTO posts 
+                                        (
+                                            content,
+                                            category,
+                                            tags,
+                                            has_media,
+                                            media_urls,
+                                            media_types
+                                        )
+                                        VALUES (?, ?, ?, ?, ?, ?)
+                                        RETURNING *""",
+                                        [
+                                            post.content,
+                                            post.category,
+                                            tags_json,
+                                            post.has_media,
+                                            media_urls_json,
+                                            media_types_json
+                                        ]
+                                        )
+
+        if result and result[0]["results"]:
+            created_post = result[0]["results"][0]
+
+            # Convert JSON strings back to lists for response
+            created_post["tags"] = deserialize_list(created_post.get("tags"))
+            created_post["media_urls"] = deserialize_list(created_post.get("media_urls"))
+            created_post["media_types"] = deserialize_list(created_post.get("media_types"))
+
+            return created_post
+        else:
+            raise HTTPException(status_code=500, detail="Failed to create post")
+
+    except Exception as e:
+        print(f"Error creating post: {e}")
+        raise HTTPException(status_code=500, detail="Failed to create post")
+
+
+@app.delete("/posts/{post_id}")
+async def delete_post(post_id: int, d1: SimpleD1Client = Depends(get_d1_client)):
+    """Delete a post by ID"""
+    try:
+        result = await d1.execute_query(
+            "DELETE FROM posts WHERE id = ? RETURNING id",
+            [post_id]
+        )
+
+        if result and result[0]["results"]:
+            return {"message": f"Post {post_id} deleted successfully"}
+        else:
+            raise HTTPException(status_code=404, detail="Post not found")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error deleting post {post_id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to delete post")
