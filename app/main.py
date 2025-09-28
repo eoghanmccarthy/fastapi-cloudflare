@@ -1,10 +1,13 @@
 from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
-from .utils import serialize_list, deserialize_list
 from .schema import PostCreate, PostUpdate, PostResponse
+
+from .utils.serialization import serialize_list, deserialize_list
+from .utils.file_validation import validate_upload_file
 from .clients.d1_client import SimpleD1Client
 from .clients.r2_client import SimpleR2Client
+from .services.health_service import HealthService
 
 # Load environment variables
 load_dotenv()
@@ -13,12 +16,17 @@ app = FastAPI(title="FastAPI Cloudflare", version="1.0.0")
 
 
 # Dependency injection
-def get_d1_client():
+def get_d1_client() -> SimpleD1Client:
     return SimpleD1Client()
 
-def get_r2_client():
+def get_r2_client() -> SimpleR2Client:
     return SimpleR2Client()
 
+def get_health_service(
+    d1: SimpleD1Client = Depends(get_d1_client),
+    r2: SimpleR2Client = Depends(get_r2_client)
+) -> HealthService:
+    return HealthService(d1, r2)
 
 @app.get("/")
 def read_root():
@@ -28,24 +36,10 @@ def read_root():
     }
 
 
-# Usage in your health check:
 @app.get("/health")
-async def health_check(
-        d1: SimpleD1Client = Depends(get_d1_client),
-        r2: SimpleR2Client = Depends(get_r2_client)
-):
+async def health_check(health_service: HealthService = Depends(get_health_service)):
     try:
-        # Test D1 connection
-        await d1.test_connection()
-
-        # Test R2 connection
-        await r2.test_connection()
-
-        return {
-            "status": "healthy",
-            "database": "connected",
-            "storage": "connected"
-        }
+        return await health_service.check_health()
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Health check failed: {str(e)}")
 
@@ -84,25 +78,8 @@ async def upload_media(
 ):
     """Upload a media file to R2 storage and return the URL"""
     try:
-        # Validate file type
-        allowed_types = ["image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp"]
-        if file.content_type not in allowed_types:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File type {file.content_type} not allowed. Use: {', '.join(allowed_types)}"
-            )
-
-        # Validate file size (optional - e.g., max 10MB)
-        max_size = 10 * 1024 * 1024  # 10MB in bytes
-        file.file.seek(0, 2)  # Seek to end
-        file_size = file.file.tell()
-        file.file.seek(0)  # Reset to beginning
-
-        if file_size > max_size:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File too large. Maximum size is {max_size // (1024 * 1024)}MB"
-            )
+        # Validate file
+        file_size = validate_upload_file(file)
 
         # Upload to R2
         file_url = await r2.upload_file(file)
