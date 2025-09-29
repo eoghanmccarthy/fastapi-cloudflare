@@ -8,6 +8,7 @@ class PostCreate(BaseModel):
     has_media: bool = False
     media_urls: Optional[List[str]] = []
     media_types: Optional[List[str]] = []
+    published: Optional[bool] = False
 
 class PostUpdate(BaseModel):
     content: Optional[str] = None
@@ -16,6 +17,7 @@ class PostUpdate(BaseModel):
     has_media: Optional[bool] = None
     media_urls: Optional[List[str]] = None
     media_types: Optional[List[str]] = None
+    published: Optional[bool] = None
 
 class PostResponse(BaseModel):
     id: int

@@ -116,9 +116,10 @@ async def create_post(post: PostCreate, d1: SimpleD1Client = Depends(get_d1_clie
                                             tags,
                                             has_media,
                                             media_urls,
-                                            media_types
+                                            media_types,
+                                            published
                                         )
-                                        VALUES (?, ?, ?, ?, ?, ?)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?)
                                         RETURNING *""",
                                         [
                                             post.content,
@@ -126,7 +127,8 @@ async def create_post(post: PostCreate, d1: SimpleD1Client = Depends(get_d1_clie
                                             tags_json,
                                             post.has_media,
                                             media_urls_json,
-                                            media_types_json
+                                            media_types_json,
+                                            post.published
                                         ]
                                         )
 
